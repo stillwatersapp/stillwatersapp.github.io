@@ -5,11 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Pi²</title>
 <link href="https://fonts.googleapis.com/css2?family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-<!-- Pi Network SDK — loads in Pi Browser automatically; stub below no-ops outside it for demo -->
+<!-- Pi Network SDK -->
+<script src="https://sdk.minepi.com/pi-sdk.js"></script>
 <script>
+// Backend + mode config. Flip SANDBOX to false for Mainnet launch.
+const BACKEND_URL = 'https://pi2-backend-v8jm.onrender.com';
+const SANDBOX = true;
+const IN_PI_BROWSER = /PiBrowser/i.test(navigator.userAgent) || new URLSearchParams(location.search).has('sandbox');
 (function(){
-  if (typeof window.Pi !== 'undefined') return;
+  if (IN_PI_BROWSER && typeof window.Pi !== 'undefined') {
+    window.Pi.init({ version: '2.0', sandbox: SANDBOX });
+    return;
+  }
+  // Outside Pi Browser: demo stub (keeps the interactive demo working)
   window.Pi = {
+    _stub: true,
     _authed: false,
     authenticate: function(scopes, opts) {
       console.log('[Pi SDK stub] authenticate', scopes);
@@ -1348,11 +1358,53 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 });
 
+function backendPost(path, body) {
+  return fetch(BACKEND_URL + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(r => {
+    if (!r.ok) throw new Error('Backend ' + path + ' returned ' + r.status);
+    return r.json();
+  });
+}
+
 function handleIncompletePayment(payment) {
   // Called by Pi SDK if a previous payment was never completed
-  // In production: POST /api/payments/complete { paymentId: payment.identifier, txid: payment.transaction?.txid }
   console.log('[Pi²] Incomplete payment found:', payment);
+  if (Pi._stub) return;
   showToast('Resuming previous payment…');
+  backendPost('/payments/incomplete', { payment }).catch(e => console.error(e));
+}
+
+// Shared Pi payment flow: client create -> server approve -> server complete
+function piPay(amount, memo, metadata, onDone) {
+  Pi.createPayment(
+    { amount: Number(amount.toFixed(2)), memo, metadata },
+    {
+      onReadyForServerApproval: function(paymentId) {
+        console.log('[Pi²] Ready for approval:', paymentId);
+        if (Pi._stub) return;
+        backendPost('/payments/approve', { paymentId })
+          .catch(e => { console.error(e); showToast('Approval failed — try again'); });
+      },
+      onReadyForServerCompletion: function(paymentId, txid) {
+        console.log('[Pi²] Ready for completion, txid:', txid);
+        if (Pi._stub) { onDone && onDone(txid); return; }
+        backendPost('/payments/complete', { paymentId, txid })
+          .then(() => onDone && onDone(txid))
+          .catch(e => { console.error(e); showToast('Completion failed — contact support'); });
+      },
+      onCancel: function(paymentId) {
+        console.log('[Pi²] Payment cancelled:', paymentId);
+        showToast('Payment cancelled');
+      },
+      onError: function(error, payment) {
+        console.error('[Pi²] Payment error:', error, payment);
+        showToast('Payment error — please try again');
+      }
+    }
+  );
 }
 
 // ============ ABOUT MODAL ============
@@ -1409,8 +1461,15 @@ function hidePay() {
   document.querySelector('.bottom-nav').style.display = 'flex';
 }
 function handleIncomingPay() {
+  const amount = parseFloat(document.getElementById('pay-amount-val').textContent) || 0;
+  const memo = document.getElementById('pay-memo-text').textContent || 'Pi payment';
+  const to = document.getElementById('pay-from-name').textContent;
+  if (!amount) { showToast('Invalid amount'); return; }
   showToast('Opening Pi Wallet…');
-  setTimeout(() => showToast('Payment sent ✓'), 1800);
+  piPay(amount, `Pi² payment: ${memo}`, { type: 'p2p', to }, () => {
+    showToast('Payment sent ✓');
+    setTimeout(hidePay, 1200);
+  });
 }
 
 // ============ SEND / SPLIT ============
@@ -1499,7 +1558,7 @@ function handleSend() {
   const total = people.length + 1;
   const each = (amount / total).toFixed(2);
   const params = new URLSearchParams({ from: 'pioneer_will', amount: each, total: amount.toFixed(2), memo, people: total });
-  const link = `https://stillwatersapp.github.io/pi-squared?${params}`;
+  const link = `https://pi2pay.org/?${params}`;
   document.getElementById('link-display').textContent = link;
   document.getElementById('link-card-sub').textContent = total > 1 ? `π${each} each · ${total} people` : `Direct request`;
   document.getElementById('link-card').classList.add('show');
@@ -1523,7 +1582,7 @@ function createReceiveLink() {
   const note = document.getElementById('req-note').value || 'Pi payment';
   const params = new URLSearchParams({ to: 'pioneer_will', note });
   if (amount) params.set('amount', amount);
-  receiveLink = `https://stillwatersapp.github.io/pi-squared?${params}`;
+  receiveLink = `https://pi2pay.org/?${params}`;
   document.getElementById('receive-link-display').textContent = receiveLink;
   document.getElementById('receive-link-card').classList.add('show');
   showToast('Request link ready');
@@ -1719,39 +1778,11 @@ function completePurchase(feeWaived) {
 
   showToast(`Initiating Pi payment…`);
 
-  // Pi SDK payment flow
-  // In production: replace memo/metadata with real order data
-  Pi.createPayment(
-    {
-      amount: paidAmount,
-      memo: `Pi² purchase: ${buy.title}`,
-      metadata: {
-        item: buy.title,
-        seller: buy.seller,
-        feeWaived: feeWaived,
-        basePrice: price,
-        fee: feeWaived ? 0 : price * FEE_RATE
-      }
-    },
-    {
-      onReadyForServerApproval: function(paymentId) {
-        // TODO: POST /api/payments/approve { paymentId }
-        console.log('[Pi²] Ready for approval, paymentId:', paymentId);
-      },
-      onReadyForServerCompletion: function(paymentId, txid) {
-        // TODO: POST /api/payments/complete { paymentId, txid }
-        console.log('[Pi²] Payment complete, txid:', txid);
-        showToast(`✓ Purchased: ${buy.title}`);
-      },
-      onCancel: function(paymentId) {
-        console.log('[Pi²] Payment cancelled:', paymentId);
-        showToast('Payment cancelled');
-      },
-      onError: function(error, payment) {
-        console.error('[Pi²] Payment error:', error, payment);
-        showToast('Payment error — please try again');
-      }
-    }
+  piPay(
+    paidAmount,
+    `Pi² purchase: ${buy.title}`,
+    { item: buy.title, seller: buy.seller, feeWaived: feeWaived, basePrice: price, fee: feeWaived ? 0 : price * FEE_RATE },
+    () => showToast(`✓ Purchased: ${buy.title}`)
   );
 }
 
